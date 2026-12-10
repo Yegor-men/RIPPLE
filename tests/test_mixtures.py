@@ -1,0 +1,76 @@
+"""Simplex-grid rounding, finite corner targets and continuous inference steps."""
+import unittest
+import torch
+
+from modules import training as train
+from modules.endpoint_diffusion import quantize_simplex, triangle_training_pair, triangle_step_coefficients
+
+
+class MixtureTests(unittest.TestCase):
+    def test_near_edges_and_corners_round_to_the_grid_without_renormalizing(self):
+        weights = torch.tensor([[.999,.0005,.0005], [.0005,.999,.0005], [.0005,.0005,.999],
+                                [.501,.496,.003], [.334,.333,.333], [.335,.335,.330]])
+        result = quantize_simplex(weights)
+        expected = torch.tensor([[1.,0,0], [0,1.,0], [0,0,1.], [.50,.50,0], [.34,.33,.33], [.34,.33,.33]])
+        torch.testing.assert_close(result, expected)
+        units = (result*100).round().long()
+        torch.testing.assert_close(units.sum(1), torch.full((len(weights),), 100))
+        self.assertTrue(bool((result >= 0).all()))
+        torch.testing.assert_close(result*100, units.float(), atol=1e-5, rtol=0)
+
+    def test_sampled_weights_cover_edges_and_interior_and_match_the_actual_input(self):
+        torch.manual_seed(17)
+        image = torch.rand(600,3,2,2)
+        labels = torch.arange(600) % 10
+        batch = train.build_triangle_pair(image, labels)
+        divisions = train.DEFAULT_CONFIG.COEFFICIENT_GRID_DIVISIONS
+        units = (batch.weights*divisions).round()
+        torch.testing.assert_close(batch.weights*divisions, units, atol=1e-4, rtol=0)
+        torch.testing.assert_close(units.sum(1), torch.full((600,),float(divisions)))
+        self.assertTrue(bool((batch.weights == 0).any()))
+        self.assertTrue(bool((batch.weights > 0).all(1).any()))
+        a,b,c = (value[:,None,None,None] for value in batch.weights.unbind(1))
+        torch.testing.assert_close(batch.image, a*batch.clean+b*batch.noise+c*batch.source)
+        self.assertTrue(bool(torch.isfinite(batch.velocity).all()))
+        self.assertNotIn('generation_edge_fraction', train.checkpoint_config()['training'])
+        self.assertEqual(train.checkpoint_config()['training']['coefficient_grid_divisions'], divisions)
+
+    def test_rounding_is_nearby_and_does_not_shift_the_distribution(self):
+        torch.manual_seed(9)
+        weights = torch.distributions.Dirichlet(torch.ones(3)).sample((20000,))
+        rounded = quantize_simplex(weights)
+        self.assertLess(float((rounded-weights).abs().max()), .01)
+        torch.testing.assert_close(rounded.mean(0), weights.mean(0), atol=.0001, rtol=0)
+        for axis in range(3):
+            self.assertTrue(bool((rounded[:,axis] == 0).any()))
+
+    def test_exact_vertices_have_finite_targets_and_zero_terminal_velocity(self):
+        x,n,y = (torch.rand(3,3,2,2) for _ in range(3))
+        batch = triangle_training_pair(x,y,noise=n,weights=torch.eye(3))
+        torch.testing.assert_close(batch.image[0], x[0])
+        torch.testing.assert_close(batch.velocity[0], torch.zeros_like(x[0]))
+        torch.testing.assert_close(batch.velocity[1], x[1]-n[1])
+        torch.testing.assert_close(batch.velocity[2], x[2]-y[2])
+
+    def test_single_class_batch_preserves_the_grid(self):
+        batch = train.build_triangle_pair(torch.rand(8,3,2,2), torch.ones(8,dtype=torch.long))
+        self.assertTrue(bool((batch.weights[:,2] == 0).all()))
+        torch.testing.assert_close((batch.weights*100).round().sum(1), torch.full((8,),100.))
+
+    def test_inference_steps_are_not_rounded_to_the_training_grid(self):
+        weights = torch.tensor([[0.,.333,.667]])
+        advanced, delta = triangle_step_coefficients(weights, .003)
+        self.assertAlmostEqual(float(advanced[0,0]), .003, places=6)
+        self.assertAlmostEqual(float(advanced[0,1]/advanced[0,1:].sum()), .333, places=6)
+        self.assertAlmostEqual(float(delta), .003, places=6)
+
+    def test_invalid_quantization_inputs_are_rejected(self):
+        for weights in (torch.ones(2,3), torch.tensor([[-.1,.5,.6]]), torch.tensor([[float('nan'),0,1]])):
+            with self.assertRaises(ValueError):
+                quantize_simplex(weights)
+        with self.assertRaises(ValueError):
+            quantize_simplex(torch.tensor([[1.,0,0]]), divisions=0)
+
+
+if __name__ == '__main__':
+    unittest.main()

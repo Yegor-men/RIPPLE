@@ -1,5 +1,9 @@
 **/data/
 **/models/
+/MNIST/media/
+/omniglot/media/
+/media/
+/.idea/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
