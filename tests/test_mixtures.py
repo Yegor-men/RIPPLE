@@ -1,4 +1,4 @@
-"""Simplex-grid rounding, finite corner targets and continuous inference steps."""
+"""Continuous training mixtures, diagnostic rounding and finite corner targets."""
 import unittest
 import torch
 
@@ -20,20 +20,22 @@ class MixtureTests(unittest.TestCase):
 
     def test_sampled_weights_cover_edges_and_interior_and_match_the_actual_input(self):
         torch.manual_seed(17)
-        image = torch.rand(600,3,2,2)
-        labels = torch.arange(600) % 10
-        batch = train.build_triangle_pair(image, labels)
-        divisions = train.DEFAULT_CONFIG.COEFFICIENT_GRID_DIVISIONS
-        units = (batch.weights*divisions).round()
-        torch.testing.assert_close(batch.weights*divisions, units, atol=1e-4, rtol=0)
-        torch.testing.assert_close(units.sum(1), torch.full((600,),float(divisions)))
-        self.assertTrue(bool((batch.weights == 0).any()))
-        self.assertTrue(bool((batch.weights > 0).all(1).any()))
+        image = torch.rand(24000,3,1,1)
+        batch = triangle_training_pair(image, image.roll(1, dims=0))
+        torch.testing.assert_close(batch.weights.sum(1), torch.ones(len(image)))
+        a, b, c = batch.weights.unbind(1)
+        interior = (batch.weights > 0).all(1)
+        regions = (interior, (c == 0) & (a > 0), (b == 0) & (a > 0),
+                   (a == 0) & (b > 0) & (c > 0), b == 1, c == 1)
+        rates = torch.stack([region.float().mean() for region in regions])
+        torch.testing.assert_close(rates, torch.tensor([2/3, 1/9, 1/9, 1/18, 1/36, 1/36]),
+                                   atol=.01, rtol=0)
+        self.assertTrue(bool(((b + c) > 0).all()))
+        units = batch.weights[interior] * 1000
+        self.assertTrue(bool(((units - units.round()).abs() > .01).any()))
         a,b,c = (value[:,None,None,None] for value in batch.weights.unbind(1))
         torch.testing.assert_close(batch.image, a*batch.clean+b*batch.noise+c*batch.source)
         self.assertTrue(bool(torch.isfinite(batch.velocity).all()))
-        self.assertNotIn('generation_edge_fraction', train.checkpoint_config()['training'])
-        self.assertEqual(train.checkpoint_config()['training']['coefficient_grid_divisions'], divisions)
 
     def test_rounding_is_nearby_and_does_not_shift_the_distribution(self):
         torch.manual_seed(9)
@@ -52,10 +54,11 @@ class MixtureTests(unittest.TestCase):
         torch.testing.assert_close(batch.velocity[1], x[1]-n[1])
         torch.testing.assert_close(batch.velocity[2], x[2]-y[2])
 
-    def test_single_class_batch_preserves_the_grid(self):
+    def test_single_class_batch_folds_source_into_noise(self):
         batch = train.build_triangle_pair(torch.rand(8,3,2,2), torch.ones(8,dtype=torch.long))
         self.assertTrue(bool((batch.weights[:,2] == 0).all()))
-        torch.testing.assert_close((batch.weights*100).round().sum(1), torch.full((8,),100.))
+        torch.testing.assert_close(batch.weights.sum(1), torch.ones(8))
+        torch.testing.assert_close(batch.velocity, batch.clean - batch.noise)
 
     def test_inference_steps_are_not_rounded_to_the_training_grid(self):
         weights = torch.tensor([[0.,.333,.667]])

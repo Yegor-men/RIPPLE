@@ -73,6 +73,9 @@ def test_entry_points_are_configuration_only_and_use_ripple_folders(monkeypatch)
             module=importlib.import_module(f'{folder}.{role}')
             assert module.CONFIG.DATASET_NAME==dataset
             assert module.CONFIG.MODEL_DIR.name=='ripple'
+            if role == 'train' and dataset == 'Omniglot':
+                assert module.CONFIG.LOCAL_FEATURES is True
+                assert module.CONFIG.GRADIENT_LOSS_WEIGHT == .1
         assert not (Path(folder)/'test.py').exists()
 
 
@@ -89,6 +92,42 @@ def test_dataset_vocabulary_size_reaches_checkpoint_configuration():
     assert config['model']['num_classes']==964
     assert config['model']['architecture']==training.checkpoint_config()['model']['architecture']
     assert cfg.MODEL_DIR.name=='ripple'
+
+
+@pytest.mark.parametrize('keep_optimizer', [True, False])
+def test_training_resumes_from_latest_epoch(monkeypatch, tmp_path, keep_optimizer):
+    class TinyDataset(torch.utils.data.TensorDataset):
+        class_names = ['0', '1']
+        num_classes = len(class_names)
+        split_description = 'synthetic'
+
+    data = TinyDataset(torch.ones(2, 3, 3, 3), torch.arange(2))
+    monkeypatch.setattr(training, 'CharacterImages', lambda *args: data)
+    monkeypatch.setattr(training, 'render_samples', lambda *args, **kwargs: None)
+    cfg = training.TrainingConfig(IMAGE_SIZE=3, D_CHANNELS=8, TOKEN_COUNT=2, BLOCK_COUNT=1,
+                                  BATCH_SIZE=2, NUM_WORKERS=0, MODEL_DIR=tmp_path,
+                                  TRIANGLE_LOSS_EVERY=0, SHOW_PLOTS=False)
+    options = ['--device', 'cpu', '--validation-batches', '1']
+    training.main([*options, '--epochs', '1'], cfg=cfg)
+    first = tmp_path / 'MNIST_E0001_rift.safetensors'
+    first_contents = first.read_bytes()
+    state_path = tmp_path / 'MNIST_training_state.pt'
+    if not keep_optimizer:
+        state_path.unlink()
+
+    # The checkpoint's architecture takes precedence over fresh-run defaults.
+    cfg.D_CHANNELS = 16
+    training.main([*options, '--epochs', '2'], cfg=cfg)
+    assert first.read_bytes() == first_contents
+    second_config = json.loads((tmp_path / 'MNIST_E0002_config.json').read_text())
+    assert second_config['model']['d_channels'] == 8
+    assert second_config['training']['completed_steps'] == 2
+    history = json.loads((tmp_path / 'history.json').read_text())
+    assert [(row['epoch'], row['step']) for row in history] == [(1, 1), (2, 2)]
+    state = torch.load(state_path, weights_only=True, map_location='cpu')
+    assert {entry['step'].item() for entry in state['optimizer']['state'].values()} == {
+        2 if keep_optimizer else 1
+    }
 
 
 def test_inspection_reads_saved_training_and_rgb_histories(monkeypatch,tmp_path):

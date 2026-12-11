@@ -1,4 +1,4 @@
-"""Quantized Dirichlet mixtures and direct-path velocity supervision."""
+"""Continuous Dirichlet mixtures and direct-path velocity supervision."""
 from dataclasses import dataclass
 import math
 
@@ -62,41 +62,44 @@ def validate_triangle_weights(weights, current, mode='editing'):
     return weights / weights.sum(1, keepdim=True)
 
 
-def triangle_training_pair(clean, source, weights=None, noise=None,
-                           concentration=(1., 1., 1.), generation_edge=False, grid_divisions=100):
-    """Sample Dirichlet ABC and round to the grid before constructing Z/velocity.
+def project_training_weights(weights):
+    """Draw at most one edge, with optional endpoints only on the N–Y edge."""
+    draws = torch.rand((len(weights), 2), device=weights.device, dtype=weights.dtype)
+    edge_probabilities = (1 - weights).pow(4) / 3
+    dropped = (draws[:, :1] >= edge_probabilities.cumsum(dim=1)).sum(dim=1)
+    projected = weights.masked_fill(dropped[:, None] == torch.arange(3, device=weights.device), 0)
+    projected = projected / projected.sum(dim=1, keepdim=True)
 
-    Explicit weights are left unchanged for controlled evaluations. There is no
-    separate edge/corner sampler. A source-free batch folds Y weight into noise.
+    # On N–Y, the first half of the interval selects an endpoint in proportion
+    # to its projected weight. The second half keeps the open edge point.
+    corner = (dropped == 0) & (draws[:, 1] < .5)
+    choose_noise = draws[:, 1] < .5 * projected[:, 1]
+    vertices = torch.stack((torch.zeros_like(choose_noise), choose_noise, ~choose_noise), dim=1)
+    return torch.where(corner[:, None], vertices, projected)
+
+
+def triangle_training_pair(clean, source, weights=None, noise=None,
+                           concentration=(1., 1., 1.), generation_edge=False):
+    """Draw continuous interior, edge and starting-corner weights for Z and velocity.
+
+    Explicit weights bypass projection for controlled evaluations.
+    A source-free batch folds Y weight into noise after sampling.
     """
     clean, source = clean.clamp(0, 1), source.to(clean).clamp(0, 1)
     noise = torch.rand_like(clean) if noise is None else noise.to(clean).clamp(0, 1)
     if clean.ndim != 4 or source.shape != clean.shape or noise.shape != clean.shape:
         raise ValueError('clean, source and noise must have the same BCHW shape')
-    sampled = weights is None
-    if sampled:
+    if weights is None:
         dtype = torch.float64 if clean.dtype == torch.float64 else torch.float32
         alpha = torch.as_tensor(concentration, device=clean.device, dtype=dtype)
         if alpha.shape != (3,) or not torch.isfinite(alpha).all() or (alpha <= 0).any():
             raise ValueError('concentration must contain three finite positive values')
-        weights = torch.distributions.Dirichlet(alpha).sample((len(clean),))
+        weights = project_training_weights(torch.distributions.Dirichlet(alpha).sample((len(clean),)))
     weights = validate_triangle_weights(weights, clean)
     if generation_edge:
         weights = weights.clone()
         weights[:, 1] += weights[:, 2]
         weights[:, 2] = 0
-    if sampled:
-        unrounded = weights
-        weights = quantize_simplex(weights, grid_divisions)
-        terminal = (weights[:, 1:] == 0).all(1)
-        if bool(terminal.any()):
-            # Keep every example: move one grid unit toward whichever of N/Y
-            # had the larger weight before rounding (the nearer grid neighbor).
-            toward = unrounded[terminal, 1:].argmax(1) + 1
-            nearby = torch.zeros_like(weights[terminal])
-            nearby[:, 0] = (grid_divisions-1) / grid_divisions
-            nearby.scatter_(1, toward[:, None], 1 / grid_divisions)
-            weights[terminal] = nearby
     a, b, c = (column.to(clean.dtype).view(-1, 1, 1, 1) for column in weights.unbind(1))
     return TriangleBatch((a*clean+b*noise+c*source).detach(), weights, clean, source, noise)
 

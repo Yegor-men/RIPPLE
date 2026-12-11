@@ -32,17 +32,18 @@ class OracleVelocity(torch.nn.Module):
 
 
 class VelocityTests(unittest.TestCase):
-    def test_full_x_roundings_move_nearby_and_every_example_still_trains(self):
+    def test_near_x_interior_draws_keep_their_path_velocities(self):
         x = torch.zeros(2,3,2,2)
         unrounded = torch.tensor([[.999999,.0000008,.0000002], [.999999,.0000002,.0000008]])
-        with patch('torch.distributions.Dirichlet.sample',return_value=unrounded):
-            batch = triangle_training_pair(x,torch.ones_like(x),noise=torch.full_like(x,.5),grid_divisions=1000)
-        expected = torch.tensor([[.999,.001,0.], [.999,0.,.001]])
+        with patch('torch.distributions.Dirichlet.sample', return_value=unrounded), \
+             patch('modules.endpoint_diffusion.torch.rand', return_value=torch.full((2, 2), .9)):
+            batch = triangle_training_pair(x,torch.ones_like(x),noise=torch.full_like(x,.5))
+        expected = unrounded
         torch.testing.assert_close(batch.weights,expected)
         a,b,c = (value[:,None,None,None] for value in expected.unbind(1))
         torch.testing.assert_close(batch.image,a*x+b*.5+c)
-        torch.testing.assert_close(batch.velocity[0],torch.full_like(x[0],-.5))
-        torch.testing.assert_close(batch.velocity[1],torch.full_like(x[1],-1.))
+        torch.testing.assert_close(batch.velocity[0],torch.full_like(x[0],-.6))
+        torch.testing.assert_close(batch.velocity[1],torch.full_like(x[1],-.9))
         class ConstantVelocity(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -56,8 +57,8 @@ class VelocityTests(unittest.TestCase):
             loss, channels = train.prediction_loss(model,conditioner,x,torch.tensor([5,7]),
                                                    condition_dropout=0.,return_components=True)
         self.assertEqual(forward.call_args.args[0].shape[0],2)
-        torch.testing.assert_close(loss,torch.tensor(.965))
-        torch.testing.assert_close(channels,torch.full((3,),.965))
+        torch.testing.assert_close(loss,torch.tensor(.925))
+        torch.testing.assert_close(channels,torch.full((3,),.925))
         loss.backward()
         torch.testing.assert_close(model.value.grad,torch.tensor(1.9))
 
@@ -101,13 +102,14 @@ class VelocityTests(unittest.TestCase):
         torch.testing.assert_close(result.samples, initial+.05*.5)
 
     def test_velocity_training_and_ema_checkpoint_roundtrip(self):
+        cfg = train.TrainingConfig(LOCAL_FEATURES=False, GRADIENT_LOSS_WEIGHT=0.)
         settings = dict(d_channels=16, num_heads=2, token_count=5, block_count=1, processor_repeats=1,
                         pos_freq=2, dropout=0., query_chunk_size=13)
         model, conditioner = RIPPLE(**settings), ClassLabelConditioner(10, 5, 16)
         self.assertFalse(hasattr(model, 'rgb'))
         image, labels = torch.rand(2,3,5,7), torch.tensor([5,7])
         with patch.object(model, 'forward', wraps=model.forward) as forward:
-            loss, components = train.prediction_loss(model, conditioner, image, labels, return_components=True)
+            loss, components = train.prediction_loss(model, conditioner, image, labels, return_components=True, cfg=cfg)
             loss.backward()
             self.assertEqual(forward.call_count, 1)
             self.assertEqual(forward.call_args.kwargs['coefficients'].shape, (2,3))
@@ -115,7 +117,7 @@ class VelocityTests(unittest.TestCase):
         self.assertGreater(float(model.velocity_head.weight.grad.abs().sum()), 0.)
         ema = copy.deepcopy(model).eval().requires_grad_(False)
         train.update_ema(model, ema)
-        config = train.checkpoint_config(settings)
+        config = train.checkpoint_config(settings, cfg=cfg)
         with tempfile.TemporaryDirectory() as directory:
             train.save_checkpoint(ema, conditioner, Path(directory), 1, config)
             rebuilt, restored_conditioner, _ = build_model_from_config(config, torch.device('cpu'))
@@ -128,6 +130,52 @@ class VelocityTests(unittest.TestCase):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             self.assertEqual(actual.shape, image.shape)
             self.assertTrue(bool((actual.abs() < 1).all()))
+
+    def test_local_features_and_zero_initialized_head_roundtrip(self):
+        from modules.ripple import local_pixel_features
+
+        image = torch.tensor([[[[0., 1.]], [[0., .5]], [[0., .25]]]])
+        expected = torch.tensor([
+            1., .5, .25, (21 / 16) ** .5,
+            .5, .25, .125, (21 / 64) ** .5,
+            .25, .0625, .015625, (273 / 4096) ** .5,
+        ])
+        torch.testing.assert_close(local_pixel_features(image)[0, :, 0, 1], expected)
+        settings = dict(d_channels=16, num_heads=2, token_count=5, block_count=1, processor_repeats=1,
+                        pos_freq=2, dropout=0., query_chunk_size=1)
+        model = RIPPLE(**settings, local_features=True)
+        conditioner = ClassLabelConditioner(10, 5, 16)
+        tokens = conditioner(torch.tensor([5]))
+        velocity = model(image, tokens, [0, 1, 0])[0]
+        torch.testing.assert_close(velocity, torch.zeros_like(image), rtol=0, atol=0)
+        velocity.sum().backward()
+        self.assertGreater(float(model.velocity_head[-1].weight.grad.abs().sum()), 0.)
+        self.assertEqual(int(model.velocity_head[0].weight.grad.count_nonzero()), 0)
+        with torch.no_grad():
+            model.velocity_head[-1].weight.add_(model.velocity_head[-1].weight.grad, alpha=-.01)
+        trained_velocity = model.eval()(image, tokens, [0, 1, 0])[0]
+        self.assertGreater(int(trained_velocity.count_nonzero()), 0)
+
+        config = train.checkpoint_config(settings)
+        self.assertEqual(config['training']['gradient_loss_weight'], .1)
+        restored, _, _ = build_model_from_config(config, torch.device('cpu'))
+        restored.load_state_dict(model.state_dict(), strict=True)
+        restored.query_chunk_size = 2
+        torch.testing.assert_close(restored.eval()(image, tokens, [0, 1, 0])[0], trained_velocity)
+
+    def test_gradient_loss_matches_velocity_error_differences(self):
+        x = torch.ones(1, 3, 2, 3)
+        batch = triangle_training_pair(x, x, noise=torch.zeros_like(x), weights=[0, 1, 0])
+        prediction = torch.tensor([[0., 1., 0.], [1., 1., 0.]]).expand_as(x)
+        conditioner = ClassLabelConditioner(10, 5, 16)
+        with patch.object(train, 'build_triangle_pair', return_value=batch), \
+             patch.object(conditioner, 'forward', return_value=None):
+            loss, components = train.prediction_loss(
+                OracleVelocity(prediction), conditioner, x, torch.tensor([5]),
+                return_gradients=True,
+            )
+        torch.testing.assert_close(components, torch.tensor([.5, .5, .5, .75, 1 / 3]))
+        torch.testing.assert_close(loss, torch.tensor(.5 + .1 * (.75 + 1 / 3)))
 
     def test_velocity_trace_is_rendered_without_fabricated_anchors(self):
         image = torch.full((1,3,2,2), .4)

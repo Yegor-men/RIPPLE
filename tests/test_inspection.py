@@ -46,7 +46,6 @@ class ExperimentTests(unittest.TestCase):
              patch.object(experiments, 'sample_with_labels', side_effect=sampler), \
              patch.object(experiments, 'show_edit_grid') as plot, \
              patch.object(experiments.DEFAULT_CONFIG, 'SHOW_VELOCITY_TRACES', False), \
-             patch.object(experiments.DEFAULT_CONFIG, 'SHOW_TRIANGLE_TRACES', False), \
              patch.object(experiments.DEFAULT_CONFIG, 'EDIT_NOISE_FRACTIONS', (0.,.3,1.)):
             experiments.run_editing_experiments(None,None,{'image_channels':3},'cpu')
         self.assertEqual(len(calls),30)
@@ -60,24 +59,36 @@ class ExperimentTests(unittest.TestCase):
                 torch.testing.assert_close(targets, (labels+shift)%10)
         torch.testing.assert_close(calls[10][0], .7*sources+.3*calls[20][0])
 
-    def test_triangle_includes_the_final_nominal_coordinates(self):
-        result = SimpleNamespace(weights_trace=[torch.tensor([[0.,1.,0.]]), torch.tensor([[.5,.5,0.]])],
-                                 final_weights=torch.tensor([[1.,0.,0.]]))
-        with patch.object(experiments,'present_figure') as present:
-            experiments.show_triangle_trace(result,0,'Progress','progress')
-        figure = present.call_args.args[0]
+    def test_sampling_density_is_one_triangle_and_preserves_rng(self):
+        before = torch.random.get_rng_state()
+        with patch.object(experiments, 'present_figure') as present:
+            experiments.show_sampling_density((1., 1., 1.), cfg=experiments.InspectionConfig(SAMPLING_DENSITY_SAMPLES=321))
+        figure, name = present.call_args.args
         try:
-            torch.testing.assert_close(torch.as_tensor(figure.axes[1].lines[0].get_ydata()), torch.tensor([0.,.5,1.]))
+            self.assertEqual(name, 'training_sampling_density')
+            self.assertEqual(len(figure.axes), 2)  # Triangle and colorbar.
+            self.assertEqual(sum('%' in text.get_text() for text in figure.axes[0].texts), 6)
+            self.assertIn('321 simulated draws', figure.axes[0].get_title())
+            cells = figure.axes[0].collections[0]
+            self.assertEqual(len(cells.get_paths()), 400)
+            self.assertTrue(all(len(cell.vertices) == 4 for cell in cells.get_paths()))
+            torch.testing.assert_close(torch.random.get_rng_state(), before)
         finally:
             plt.close(figure)
 
-    def test_loss_plot_shows_total_and_rgb_velocity_errors(self):
+    def test_loss_plot_shows_rgb_and_raw_axis_losses_with_older_history(self):
         records = [dict(step=i,loss=.2/i,R=.3/i,G=.2/i,B=.1/i) for i in range(1,11)]
+        records[-1].update(horizontal_loss=.3, vertical_loss=.5)
         with tempfile.TemporaryDirectory() as directory, patch.object(plt,'show') as show:
             figure = train.plot_step_losses(records,[],Path(directory),show=True)
             try:
                 show.assert_called_once()
-                self.assertEqual(len(figure.axes[1].lines),3)
+                self.assertEqual(len(figure.axes), 4)
+                self.assertEqual([line.get_color() for line in figure.axes[1].lines],
+                                 ['tab:red', 'tab:green', 'tab:blue'])
+                for axis, expected in zip(figure.axes[2:], (.3, .5)):
+                    self.assertEqual(axis.lines[0].get_xdata().tolist(), [10])
+                    self.assertEqual(axis.lines[0].get_ydata().tolist(), [expected])
                 self.assertTrue((Path(directory)/'step_losses.png').exists())
                 self.assertTrue((Path(directory)/'step_losses.json').exists())
             finally:

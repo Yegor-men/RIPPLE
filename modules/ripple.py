@@ -22,6 +22,16 @@ def pixel_coordinates(batch, height, width, device, jitter=0.):
     return xy / max(height, width)
 
 
+def local_pixel_features(image):
+    """Group RGB, signed residuals and squared residuals with their channel norms."""
+    local_mean = F.avg_pool2d(image, kernel_size=3, stride=1, padding=1, count_include_pad=False)
+    residual = image - local_mean
+    squared_residual = residual.square()
+    groups = (image, residual, squared_residual)
+    return torch.cat([feature for group in groups
+                      for feature in (group, torch.linalg.vector_norm(group, dim=1, keepdim=True))], dim=1)
+
+
 def split_heads(value, heads):
     return value.unflatten(-1, (heads, value.shape[-1] // heads)).transpose(-3, -2)
 
@@ -224,7 +234,7 @@ class RIPPLE(nn.Module):
                  query_chunk_size=4096, read_heads=None, write_heads=None,
                  read_qk_channels=None, read_v_channels=None,
                  write_qk_channels=None, write_v_channels=None, rope_base=10000.,
-                 coefficient_frequencies=6):
+                 coefficient_frequencies=6, local_features=False):
         super().__init__()
         num_heads = max(1, d_channels // 64) if num_heads is None else num_heads
         read_heads = num_heads if read_heads is None else read_heads
@@ -248,14 +258,25 @@ class RIPPLE(nn.Module):
         self.num_heads, self.block_count, self.processor_repeats = num_heads, block_count, processor_repeats
         self.coordinate_jitter, self.checkpointing = coordinate_jitter, checkpointing
         self.register_buffer("frequencies", 2. ** torch.arange(pos_freq))
-        self.image_projection = linear(c_channels + 4 * pos_freq, d_channels)
+        self.local_features = local_features
+        self.query_chunk_size = query_chunk_size
+        pixel_channels = 3 * (c_channels + 1) if local_features else c_channels
+        self.image_projection = linear(pixel_channels + 4 * pos_freq, d_channels)
         self.blocks = nn.ModuleList(
             RIPPLEBlock(d_channels, num_heads, read_heads, write_heads, query_chunk_size,
                                   read_qk_channels, read_v_channels, write_qk_channels, write_v_channels,
                                   dropout=dropout, attention_dropout=attention_dropout, rope_base=rope_base)
             for _ in range(block_count))
         self.output_norm = nn.LayerNorm(d_channels)
-        self.velocity_head = linear(d_channels, c_channels, variance_scaling=False)
+        if local_features:
+            head_width = d_channels + pixel_channels
+            rgb_projection = linear(4 * head_width, c_channels)
+            nn.init.zeros_(rgb_projection.weight)
+            self.velocity_head = nn.Sequential(
+                linear(head_width, 4 * head_width), nn.SiLU(), nn.Dropout(dropout), rgb_projection,
+            )
+        else:
+            self.velocity_head = linear(d_channels, c_channels, variance_scaling=False)
 
     def position_features(self, batch, height, width, device):
         coordinates = pixel_coordinates(batch, height, width, device,
@@ -268,7 +289,9 @@ class RIPPLE(nn.Module):
             raise ValueError("Expected nonempty BCHW pixels with the configured channels")
         batch, _, height, width = image.shape
         position = self.position_features(batch, height, width, image.device).to(self.image_projection.weight.dtype)
-        points = torch.cat((image.flatten(2).transpose(1, 2).to(position), position), -1)
+        raw_pixels = local_pixel_features(image) if self.local_features else image
+        raw_pixels = raw_pixels.flatten(2).transpose(1, 2).to(position)
+        points = torch.cat((raw_pixels, position), -1)
         initial_pixels = self.image_projection(points)
         from modules.endpoint_diffusion import validate_triangle_weights
         if coefficients is None:
@@ -290,7 +313,16 @@ class RIPPLE(nn.Module):
                         output, pixels = checkpoint(block, output, pixels, conditioning, use_reentrant=False)
                     else:
                         output, pixels = block(output, pixels, conditioning)
-            features = self.output_norm(pixels)
-            velocity = self.velocity_head(features).tanh()
+            if self.local_features:
+                # Bound the expanded MLP activations for large images.
+                pixel_chunks = pixels.split(self.query_chunk_size, dim=1)
+                raw_chunks = raw_pixels.split(self.query_chunk_size, dim=1)
+                updates = []
+                for pixel_chunk, raw_chunk in zip(pixel_chunks, raw_chunks):
+                    features = self.output_norm(pixel_chunk)
+                    updates.append(self.velocity_head(torch.cat((features, raw_chunk.to(features)), -1)))
+                velocity = torch.cat(updates, dim=1).tanh()
+            else:
+                velocity = self.velocity_head(self.output_norm(pixels)).tanh()
             predictions.append(velocity.transpose(1, 2).reshape(batch, self.c_channels, height, width))
         return predictions

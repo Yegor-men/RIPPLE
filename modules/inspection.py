@@ -10,7 +10,9 @@ import torch
 from modules.character_data import CharacterImages, PROJECT_ROOT, experiment_folder
 from modules.inference import load_checkpoint as load_model_checkpoint
 from modules.triangle_sampling import run_triangle_sampling
-from modules.velocity_diagnostics import fixed_character_cases, evaluate_triangle_losses, plot_triangle_losses, save_triangle_losses
+from modules.endpoint_diffusion import project_training_weights
+from modules.velocity_diagnostics import (fixed_character_cases, evaluate_triangle_losses, plot_triangle_losses,
+                                          save_triangle_losses, plot_sampling_density)
 
 
 @dataclass
@@ -44,11 +46,12 @@ class InspectionConfig:
     GENERATION_TRACE_CLASSES: tuple = (5, 7)  # Selected class IDs for complete generation traces.
     EDIT_TRACE_PAIRS: tuple = ((5, 6), (3, 8), (6, 5), (8, 3))  # Source/target class IDs selected for complete intermediate-state traces.
     EDIT_TRACE_NOISE_FRACTIONS: tuple = (0.0, 0.25, 0.75)  # Noise levels at which selected editing pairs produce full traces.
-    SHOW_TRIANGLE_TRACES: bool = True  # Whether nominal coefficient trajectories are displayed.
     SHOW_VELOCITY_TRACES: bool = True  # Whether intermediate pixels and velocity predictions are displayed.
-    RUN_TRIANGLE_LOSS_EXPERIMENTS: bool = True  # Whether fixed-triplet on/off-grid coefficient error maps are evaluated.
+    RUN_TRIANGLE_LOSS_EXPERIMENTS: bool = True  # Whether fixed-triplet coefficient error maps are evaluated.
+    SHOW_SAMPLING_DENSITY: bool = True  # Simulate the current training sampler for a single density plot.
+    SAMPLING_DENSITY_SAMPLES: int = 10_000  # Number of simulated draws for the density plot.
     TRIANGLE_LOSS_PAIRS: tuple = ((5, 7), (3, 8))  # Held-out target/source class IDs defining fixed X/N/Y loss-map triplets.
-    TRIANGLE_LOSS_DIVISIONS: int = 20  # Loss-map mesh density; must divide the checkpoint coefficient-grid resolution.
+    TRIANGLE_LOSS_DIVISIONS: int = 20  # Loss-map subdivisions per triangle side.
     TRIANGLE_LOSS_BATCH_SIZE: int = 8  # Coefficient probes evaluated together during loss-map sweeps.
     TRIANGLE_LOSS_SEED: int = 12345  # Local seed fixing the diagnostic noise fields.
     TRIANGLE_LOSS_SPLIT_RGB: bool = False  # Whether separate color-channel loss maps are displayed.
@@ -82,7 +85,9 @@ def load_checkpoint(device, *, cfg=DEFAULT_CONFIG):
     print(f'Attention: {model.d_channels}-wide pixels ↔ {model.token_count} active text/PAD slots (RoPE); no learned image latents')
     print(f'Pixel/workspace communication: {model.block_count} sets × {model.processor_repeats} repeats; one velocity head')
     print('Checkpoint training pixel sizes:', config.get('training', {}).get('image_sizes', [config.get('image_size')]))
-    model_config = dict(model_config, coefficient_grid_divisions=config.get('training', {}).get('coefficient_grid_divisions', 100), training_image_size=config.get('image_size', cfg.EDIT_SIZE))
+    training_config = config.get('training', {})
+    model_config = dict(model_config, dirichlet_concentration=training_config.get('dirichlet_concentration', (1., 1., 1.)),
+                        training_image_size=config.get('image_size', cfg.EDIT_SIZE))
     return (model, conditioner, model_config)
 
 
@@ -144,9 +149,6 @@ def show_velocity_trace(result, sample_index, title, name, *, cfg=DEFAULT_CONFIG
     for step, state in enumerate(result.image_trace):
         draw_pixels(axes[0, step], state[sample_index])
         axes[0, step].set_title(f'Step {step}', fontsize=8)
-        if step < steps:
-            a, b, c = result.weights_trace[step][sample_index].tolist()
-            axes[0, step].set_title(f'Step {step}\na={a:.3g}, b={b:.3g}, c={c:.3g}', fontsize=7)
         for row, (_, trace) in enumerate(rows, 1):
             if step == steps:
                 axes[row, step].axis('off')
@@ -193,14 +195,6 @@ def show_generation_grid(images, labels, title, name, *, cfg=DEFAULT_CONFIG):
     present_figure(fig, name, cfg=cfg)
 
 
-def abc_to_triangle(weights):
-    """Barycentric display coordinates: a*X + b*N + c*Y, never image-space PCA."""
-    weights = torch.as_tensor(weights).detach().float().cpu()
-    if weights.shape[-1] != 3:
-        raise ValueError('Expected coefficients in a (X), b (N), c (Y) order')
-    return torch.stack((weights[..., 2] + 0.5 * weights[..., 0], math.sqrt(3) / 2 * weights[..., 0]), -1)
-
-
 def show_edit_grid(sources, inputs, control, outputs, noise_fraction, *, cfg=DEFAULT_CONFIG):
     shifts = list(outputs)
     rows = [sources, inputs, control] + [outputs[shift] for shift in shifts]
@@ -241,36 +235,11 @@ def sample_with_labels(model, conditioner, initial, labels, return_trace=False, 
     return run_triangle_sampling(model, initial, conditioner(labels), conditioner(torch.full_like(labels, conditioner.num_classes)), num_steps=cfg.SAMPLE_NUM_STEPS, step_size=cfg.SAMPLE_STEP_SIZE, schedule=cfg.SAMPLE_SCHEDULE, cfg_scale=cfg.SAMPLE_CFG_SCALE, return_trace=return_trace, mode=mode, initial_weights=initial_weights, progress=cfg.SHOW_PROGRESS, progress_desc=f'{cfg.DATASET_NAME} inspection')
 
 
-def show_triangle_trace(result, sample_index, title, name, *, cfg=DEFAULT_CONFIG):
-    """Nominal scheduler coordinates, not an image-space projection or fit."""
-    weights = torch.stack([value[sample_index] for value in result.weights_trace] + [result.final_weights[sample_index]])
-    points = abc_to_triangle(weights)
-    vertices = abc_to_triangle(torch.eye(3))
-    fig, (triangle, curves) = plt.subplots(1, 2, figsize=(12, 5))
-    boundary = vertices[[0, 1, 2, 0]]
-    triangle.plot(boundary[:, 0], boundary[:, 1], color='.5')
-    triangle.plot(points[:, 0], points[:, 1], color='tab:blue')
-    dots = triangle.scatter(points[:, 0], points[:, 1], c=range(len(points)), cmap='viridis', s=25)
-    for label, vertex in zip(('X / a', 'N / b', 'Y / c'), vertices):
-        triangle.annotate(label, vertex.tolist(), xytext=(0, 8), textcoords='offset points', ha='center')
-    triangle.set(xlim=(-0.1, 1.1), ylim=(-0.1, 1.0), aspect='equal', title='Nominal X/N/Y coordinates')
-    triangle.axis('off')
-    fig.colorbar(dots, ax=triangle, label='Step')
-    for index, label in enumerate(('a / X', 'b / N', 'c / Y')):
-        curves.plot(range(len(weights)), weights[:, index], label=label)
-    curves.set(xlabel='Step', ylabel='Tracked weight', ylim=(-0.03, 1.03))
-    curves.grid(alpha=0.2)
-    curves.legend()
-    fig.suptitle(f'{title}\nScheduler progress; includes final weights. Model error and CFG can change the actual image path.')
-    fig.tight_layout(rect=(0, 0, 1, 0.9))
-    present_figure(fig, name, cfg=cfg)
-
-
 @torch.no_grad()
 def run_generation_case(model, conditioner, device, height, width, title, name, *, cfg=DEFAULT_CONFIG):
     labels = class_labels(cfg.GENERATION_SAMPLES_PER_CLASS, device, cfg=cfg)
     initial = torch.rand(len(labels), model.c_channels, height, width, device=device)
-    capture = cfg.SHOW_VELOCITY_TRACES or cfg.SHOW_TRIANGLE_TRACES
+    capture = cfg.SHOW_VELOCITY_TRACES
     result = sample_with_labels(model, conditioner, initial, labels, return_trace=capture, cfg=cfg)
     show_generation_grid(result.samples.float().cpu(), labels.cpu(), title, name, cfg=cfg)
     if capture:
@@ -279,10 +248,7 @@ def run_generation_case(model, conditioner, device, height, width, title, name, 
             if not indices.numel():
                 continue
             index = int(indices[0])
-            if cfg.SHOW_VELOCITY_TRACES:
-                show_velocity_trace(result, index, f'{title} | generate {label}', f'{name}_{label}_velocity', cfg=cfg)
-            if cfg.SHOW_TRIANGLE_TRACES:
-                show_triangle_trace(result, index, f'{title} | generate {label}', f'{name}_{label}_triangle', cfg=cfg)
+            show_velocity_trace(result, index, f'{title} | generate {label}', f'{name}_{label}_velocity', cfg=cfg)
 
 
 @torch.no_grad()
@@ -303,18 +269,25 @@ def run_editing_experiments(model, conditioner, model_config, device, *, cfg=DEF
         for shift in shifts:
             labels = cyclic_edit_labels(source_labels, shift, cfg=cfg)
             pairs = [(source, target) for source, target in cfg.EDIT_TRACE_PAIRS if source in cfg.CLASS_IDS and target in cfg.CLASS_IDS and (int(cyclic_edit_labels(torch.tensor([source]), shift, cfg=cfg)[0]) == target)]
-            capture = (cfg.SHOW_VELOCITY_TRACES or cfg.SHOW_TRIANGLE_TRACES) and bool(pairs) and any((math.isclose(fraction, value) for value in cfg.EDIT_TRACE_NOISE_FRACTIONS))
+            capture = cfg.SHOW_VELOCITY_TRACES and bool(pairs) and any((math.isclose(fraction, value) for value in cfg.EDIT_TRACE_NOISE_FRACTIONS))
             result = sample_with_labels(model, conditioner, initial, labels, return_trace=capture, mode='editing', initial_weights=weights, cfg=cfg)
             outputs[shift] = result.samples.float().cpu()
             if capture:
                 for source, target in pairs:
                     title = f'Edit {source} → {target} | {cfg.EDIT_SIZE}px | noise={fraction:g}'
                     prefix = f'edit_{source}_{target}_noise_{fraction:g}'
-                    if cfg.SHOW_VELOCITY_TRACES:
-                        show_velocity_trace(result, cfg.CLASS_IDS.index(source), title, prefix + '_velocity', cfg=cfg)
-                    if cfg.SHOW_TRIANGLE_TRACES:
-                        show_triangle_trace(result, cfg.CLASS_IDS.index(source), title, prefix + '_triangle', cfg=cfg)
+                    show_velocity_trace(result, cfg.CLASS_IDS.index(source), title, prefix + '_velocity', cfg=cfg)
         show_edit_grid(pixels.cpu(), initial.cpu(), control.samples.float().cpu(), outputs, fraction, cfg=cfg)
+
+
+def show_sampling_density(concentration, *, cfg=DEFAULT_CONFIG):
+    if cfg.SAMPLING_DENSITY_SAMPLES < 1:
+        raise ValueError('SAMPLING_DENSITY_SAMPLES must be positive')
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(cfg.TRIANGLE_LOSS_SEED)
+        base = torch.distributions.Dirichlet(torch.tensor(concentration)).sample((cfg.SAMPLING_DENSITY_SAMPLES,))
+        weights = project_training_weights(base)
+    present_figure(plot_sampling_density(weights), 'training_sampling_density', cfg=cfg)
 
 
 def run_triangle_loss_experiments(model, conditioner, config, device, *, cfg=DEFAULT_CONFIG):
@@ -322,7 +295,7 @@ def run_triangle_loss_experiments(model, conditioner, config, device, *, cfg=DEF
     cases = fixed_character_cases(dataset, cfg.TRIANGLE_LOSS_PAIRS, config['training_image_size'], cfg.TRIANGLE_LOSS_SEED)
     print(f'{cfg.DATASET_NAME} triangle velocity-loss sweep: {len(cases)} fixed triplets', flush=True)
     use_bf16 = torch.device(device).type == 'cuda' and torch.cuda.is_bf16_supported()
-    results = evaluate_triangle_losses(model, conditioner, cases, device, divisions=cfg.TRIANGLE_LOSS_DIVISIONS, training_divisions=config['coefficient_grid_divisions'], batch_size=cfg.TRIANGLE_LOSS_BATCH_SIZE, use_bf16=use_bf16)
+    results = evaluate_triangle_losses(model, conditioner, cases, device, divisions=cfg.TRIANGLE_LOSS_DIVISIONS, batch_size=cfg.TRIANGLE_LOSS_BATCH_SIZE, use_bf16=use_bf16)
     title = f'{cfg.DATASET_NAME} held-out velocity loss across ABC'
     figure = save_triangle_losses(results, cfg.FIGURE_DIR, 'triangle_velocity_losses', title=title, split_rgb=cfg.TRIANGLE_LOSS_SPLIT_RGB) if cfg.SAVE_FIGURES else plot_triangle_losses(results, title, cfg.TRIANGLE_LOSS_SPLIT_RGB)
     try:
@@ -356,12 +329,12 @@ def show_loss_curves(*, cfg=DEFAULT_CONFIG):
     if epochs:
         axes[0].plot([r.get('step', r['epoch']) for r in epochs], [r['validation_loss'] for r in epochs], 'o-', label='EMA validation')
     for axis in axes:
-        axis.set(xlabel='Optimizer step', ylabel='Velocity MSE')
+        axis.set_xlabel('Optimizer step')
         axis.grid(alpha=0.2)
         if axis.lines:
             axis.legend()
-    axes[0].set_title('Total error')
-    axes[1].set_title('Color-channel error')
+    axes[0].set(title='Total error', ylabel='Velocity loss')
+    axes[1].set(title='Color-channel error', ylabel='Velocity MSE')
     fig.suptitle(f'{cfg.DATASET_NAME} saved training history')
     fig.tight_layout()
     present_figure(fig, 'training_loss_history', cfg=cfg)
@@ -375,6 +348,8 @@ def main(*, cfg=DEFAULT_CONFIG):
         raise ValueError('Inspection class IDs must belong to the checkpoint vocabulary')
     if cfg.SHOW_LOSS_CURVES:
         show_loss_curves(cfg=cfg)
+    if cfg.SHOW_SAMPLING_DENSITY:
+        show_sampling_density(config['dirichlet_concentration'], cfg=cfg)
     if cfg.RUN_TRIANGLE_LOSS_EXPERIMENTS:
         run_triangle_loss_experiments(model, conditioner, config, device, cfg=cfg)
     if cfg.RUN_RESOLUTION_EXPERIMENTS:

@@ -28,17 +28,24 @@ full pixel-to-pixel attention, patch concatenation, or an autoencoder. Continuou
 image coordinates and a compact attention workspace are the architectural basis
 for the resolution and aspect-ratio experiments.
 
-The current MNIST and Omniglot experiments share the same architecture and
-training/inspection/gallery workflows. The model predicts a single RGB
-**velocity**, conditioned on the known mixture coefficients `a(X), b(N), c(Y)`
-for target image, noise and source image. The sampler tracks these coefficients
+MNIST and Omniglot share the same pixel/workspace blocks, local pixel features,
+velocity head, mixture sampler, and loss formulation. Both predict an RGB
+**velocity** conditioned on the supplied mixture coefficients `a(X), b(N), c(Y)`
+for target image, noise, and source image. The sampler tracks those coefficients
 throughout generation or editing.
+
+| Training setting | MNIST | Omniglot |
+|---|---|---|
+| Image size | 28 × 28 | 105 × 105 |
+| Learned blocks × stack passes | 2 × 3 | 6 × 1 |
+| Gradient loss weight | 1.0 | 0.1 |
+| Batch size | 32 | 16 |
 
 ## Architecture
 
 The running tensors are image features `[B, H*W, D]` and a conditioning workspace
-`[B, T, D]`. Training defaults are `D=512` and `T=10`. There are six distinct
-blocks, with one whole-stack repetition by default. Every block does:
+`[B, T, D]`. Both configurations use `D=512`, `T=10`, and eight attention
+heads for workspace, read, and write attention. Every block does:
 
 ```text
 preprocess -> read -> postprocess -> write
@@ -46,12 +53,13 @@ preprocess -> read -> postprocess -> write
 
 All four stages have **independent attention, MLP, normalization and AdaLN
 projection parameters**, both within each block and across different blocks.
-Pixel and workspace states persist through the entire forward pass.
+Pixel and workspace states persist through the entire forward pass. MNIST
+reuses the same two sets of parameters across its three stack passes.
 
 ```mermaid
 flowchart TD
-    I[RGB + continuous coordinate features] --> P[Persistent pixel features]
-    C[Active left-PAD tokens + digit] --> W[Persistent conditioning workspace]
+    I[Local pixel features] --> P[Pixel projection with continuous coordinate features]
+    C[Active left-PAD tokens + class] --> W[Persistent conditioning workspace]
     A[a X, b N, c Y] --> E[Fourier features + MLP: one coefficient embedding]
     W --> S1[Preprocess: workspace bidirectional attention + MLP]
     E --> S1
@@ -64,16 +72,17 @@ flowchart TD
     P --> WR
     E --> WR
     WR --> NEXT[Carry updated pixels and workspace into the next block]
-    NEXT --> OUT[After all blocks: pixel LayerNorm + linear RGB projection]
+    NEXT --> OUT[Pixel LayerNorm and velocity head]
+    I -. Raw-feature skip .-> OUT
     OUT --> V[Velocity = tanh of raw output]
 ```
 
 ### Pixels and continuous coordinates
 
-Each RGB pixel is concatenated with sine/cosine Fourier features of its `(x,y)`
-position, then projected once to width `D`. Six frequencies per axis give
-24 coordinate features: 27 inputs including RGB. The original RIFT coordinate
-convention uses the enclosing square as a common distance unit:
+Each pixel's input features are concatenated with sine/cosine Fourier features
+of its `(x,y)` position, then projected to width `D`. Six frequencies per axis
+give 24 position features, for a total of 36 projection inputs. Position uses the side length of the enclosing square as the
+common distance unit:
 
 ```text
 x = (column + 0.5 - width/2) / max(height, width)
@@ -89,8 +98,51 @@ shared across blocks and CFG branches. Inference uses pixel centers.
 There is no required image-size divisor or minimum of 64 pixels. Positive
 rectangular sizes, including odd dimensions, are accepted. Aspect-ratio tests
 round only to integer pixel dimensions, near the requested total pixel budget.
-Unseen-resolution quality is an experimental result, not a guarantee of the
-coordinate system.
+The normalized coordinates provide a common spatial frame across sizes.
+Local features also depend on the spacing of the input pixel grid.
+Inspection measures how the resulting model generalizes to new resolutions.
+
+### Local pixel features
+
+For the current image `Z`, let `p=(R,G,B)` be a pixel and `μ` be its per-channel
+mean in a centered 3×3 window, including the pixel itself. At the border the
+mean uses only in-bounds pixels. Let `r=p−μ`. Each pixel carries these 12 values:
+
+| Channels | Values |
+|---|---|
+| 1–3 | RGB values `p` |
+| 4 | RGB magnitude `sqrt(R² + G² + B²)` |
+| 5–7 | Signed per-channel residuals `r` |
+| 8 | Euclidean distance to the local mean color `sqrt(sum(r²))` |
+| 9–11 | Per-channel squared residuals `r²` |
+| 12 | Magnitude of the squared residual vector `sqrt(sum(r⁴))` |
+
+The signed residuals encode the direction of local contrast. The squared
+residuals and norms expose its magnitude alongside the original color.
+These features are computed from the current image at each model call and
+shared by the conditional and null branches. The fixed window gives the model
+one pixel of local context on each side at any resolution.
+
+#### Local detail across resolutions
+
+RIPPLE treats each value as a color sample at a point. The 3×3 mean averages
+nine neighboring samples in the interior, with no fixed footprint in
+normalized image coordinates. The noise source draws each RGB channel
+independently from a uniform distribution at every point. Changing the grid
+size changes how many draws there are, while the joint distribution of the
+nine noise values stays the same. The local features therefore have the same
+distribution at interior noise pixels across resolutions. For example, the
+expected squared residual for one channel is `(1 - 1/9) / 12 = 2/27`.
+
+For a structured image, adding samples brings neighbors closer together.
+Residuals can shrink on smooth gradients, and a finer grid can reveal
+texture or small strokes that a coarser grid missed. The squared residual is
+a measure of local detail energy at the current sampling scale. Providing it
+alongside the signed residual, RGB values, and noise coefficient gives the
+model a way to distinguish local structure from noise. The same feature rule
+applies at every resolution, and independent noise has the same local
+statistics. The response to real image content depends on which details the
+grid resolves.
 
 ### Conditioning tokens are the workspace
 
@@ -155,20 +207,25 @@ identity residual update; its gates learn to admit attention and MLP updates.
 | Postprocess | Workspace | Workspace | Workspace |
 | Write | Image features | Workspace | Image features |
 
-All MLPs have the same structure with independent parameters between stages:
+The block MLPs have the same structure with independent parameters between stages:
 `D -> 4*D -> SiLU -> dropout -> D -> dropout`. Attention also has an output
 projection and dropout. MLP/attention-output dropout defaults to 0.1;
 attention-weight dropout defaults to zero. All attention is bidirectional.
 
-After all blocks, a per-pixel LayerNorm and **one** `D -> 3` projection produce:
+### Velocity heads
 
-```text
-velocity = tanh(raw_velocity)
-```
+After the blocks, the model applies per-pixel LayerNorm and concatenates the 12
+input pixel features onto each normalized pixel vector. The head applies
+`(D+12) -> 4*(D+12) -> SiLU -> dropout -> 3`, then applies `tanh` to the final
+projection, giving one bounded velocity per RGB channel before guidance.
 
-Each component is in `(-1,1)` before CFG. There are no new-model X/N/Y heads.
-The residual pixel path preserves local information while the workspace carries
-information between different pixels.
+The final projection's weights and biases initialize to zero, giving
+exactly zero velocity at initialization. The expansion uses fan-in-scaled
+random weights. The block attention outputs and MLP compression layers also
+use fan-in-scaled random weights, so each residual update starts at zero through
+its AdaLN gate. On the first backward pass, the readout receives gradients
+at its final projection. Gradients reach earlier layers once that projection
+updates.
 
 ### Attention and memory
 
@@ -180,15 +237,17 @@ coefficient MLP provide numeric conditioning throughout.
 
 PyTorch scaled-dot-product attention uses an available backend, including
 FlashAttention when supported. Write queries are chunked (4096 pixels by
-default), reusing workspace K/V across chunks. Image K/V are refreshed every
+default), reusing workspace K/V across chunks. The velocity head also
+processes pixels in chunks to bound its expanded activations. Image K/V are refreshed every
 read. Persistent image features still require `P*D` values, and per-pixel MLPs
 still cost computation. Gradient checkpointing recomputes whole blocks during
 backward.
 
 ## Training: direct-path velocity
 
-Let X be the desired digit, Y a different-class source digit and N independent
-uniform RGB noise. Coefficients refer to full-image mixtures:
+Let X be a clean drawing of the requested class, Y a different-class drawing
+selected from the same minibatch, and N independent uniform RGB noise in
+`[0,1]`. Coefficients refer to full-image mixtures:
 
 ```text
 Z = a*X + b*N + c*Y
@@ -198,38 +257,59 @@ velocity_target = X - base
 ```
 
 For a fixed base, `Z=a*X+(1-a)*base`, so the target is the derivative with respect
-to progress `a`. It is **not** `X-Z`. The N:Y ratio stays fixed along each direct
-training path. Pure generation targets `X-N`; pure editing targets `X-Y`.
-The terminal X vertex has no unique N:Y ratio. If a sampled point rounds to
-`(a,b,c)=(1,0,0)`, move it one grid unit toward whichever of N/Y had the larger
-unrounded coefficient. With 1000 divisions this is `(0.999,0.001,0)` or
-`(0.999,0,0.001)`. Z, conditioning and the velocity target all use the adjusted
-point. Every example remains in the batch and receives gradients. The mixture
-helper retains a finite zero placeholder for explicit terminal-X diagnostic probes.
+to progress `a`. The N:Y ratio stays fixed along each direct training path.
+Pure generation targets `X-N`, and pure editing targets `X-Y`.
+The terminal X vertex has no unique N:Y ratio, so sampled training mixtures
+exclude it. Explicit terminal-X diagnostic probes use a finite zero placeholder.
 
-Training uses one model pass and velocity MSE. Every example draws ABC from
-`Dirichlet(1,1,1)`, then rounds onto a coefficient simplex grid. With G grid
-divisions, the spacing is 1/G and the integer counts sum to G. Floor the three
-scaled coordinates, then allocate remaining units to their largest fractional
-remainders. The current training configuration uses G=1000, or 0.001 spacing.
-There is no independent edge/corner sampler or fixed edge fraction. Rounding
-can naturally produce zero coordinates and exact vertices.
+### Coefficient sampling
 
-`COEFFICIENT_GRID_DIVISIONS` controls the grid. The **rounded** weights are
-used both to construct Z and to condition the model, ensuring those inputs agree.
-If a batch has no different-class source, its Y weight is folded into N. Explicit
-weights supplied for controlled evaluation are not rounded. Inference scheduler
-coordinates are also not rounded: AdaLN can receive intermediate values between
-the training grid points.
+Each example starts with a continuous draw from `Dirichlet(1,1,1)`. A single
+categorical draw selects one edge or keeps the interior sample. Each edge gets
+probability `(1 - dropped_coefficient)^4 / 3`, favoring projections from nearby
+interior points. To project, set the missing coefficient to zero and
+renormalize the other two. On N–Y, half of the projections stay on the open
+edge. The other half become N or Y, with odds given by the projected N and Y
+weights. This includes all three kinds of inference start: pure noise, a clean
+source, and a source mixed with noise.
 
-Conditioning dropout replaces the digit with PAD in 10% of examples. Numeric
-conditioning remains available. The image, full noise/source mixture and direct
-velocity target are unchanged in form.
+| Location | Expected share with a different-class source |
+|---|---:|
+| Interior | 2/3 |
+| Open X–N edge | 1/9 |
+| Open X–Y edge | 1/9 |
+| Open N–Y edge | 1/18 |
+| N corner | 1/36 |
+| Y corner | 1/36 |
+| X corner | 0 |
+
+The final coefficients determine Z, model conditioning, and the velocity
+target. If a batch has no different-class source, its Y weight is folded
+into N. Explicit coefficients bypass this sampling procedure.
+
+### Loss
+
+In one forward pass, the model predicts velocity from `Z`, the target class,
+and the final ABC coefficients. Class conditioning drops to all-PAD for 10%
+of training examples, with ABC still supplied. This trains both branches used
+for classifier-free guidance.
+
+```text
+error = prediction - velocity_target
+pixel_loss = mean(error²)
+gradient_loss = mean(diff_x(error)²) + mean(diff_y(error)²)
+loss = pixel_loss + gradient_loss_weight * gradient_loss
+```
+
+The differences are taken between adjacent pixels along each spatial axis.
+Because this loss measures differences of the **prediction error**, a sharp
+edge incurs zero gradient loss when its velocity differences match the target.
+The gradient term is part of the objective in training and validation. RGB
+loss curves and triangle maps report pixel velocity MSE.
 
 ## Entry points and settings
 
-Each dataset has three small configuration entry points. Their `CONFIG` objects
-use shared workflows, so fixes and model changes apply to both datasets.
+Each dataset has three configuration entry points backed by shared workflows.
 
 | Purpose | MNIST | Omniglot |
 |---|---|---|
@@ -251,23 +331,19 @@ python omniglot/inspection.py
 python omniglot/inference.py
 ```
 
-Configuration comments describe the setting's function and valid behavior,
-independently of its selected value. For example, scheduler comments explain
-both fixed linear progress and geometric phi progress. Additional shared defaults
-are defined by `TrainingConfig`, `InspectionConfig` and `GalleryConfig` in their
-respective workflow modules.
+The entry-point `CONFIG` objects select dataset-specific settings.
+`TrainingConfig`, `InspectionConfig`, and `GalleryConfig` define shared defaults.
 
 ### Datasets and class IDs
 
 Both datasets expose RGB tensors, class IDs and matching class vocabularies.
-MNIST uses its official training/test examples. Omniglot uses the background
-character set and holds out every fifth drawing within each character: 16
-training and 4 held-out drawings from each of its 20-example classes. This keeps
-conditioning class IDs the same during training and inspection. Class names and
-drawing filenames are sorted so filesystem listing order does not change IDs or
-held-out selections. The official
-disjoint evaluation-character set is not used as a same-label validation set.
-Native foreground/background polarity is preserved.
+MNIST uses its official 60,000 training and 10,000 test examples. Omniglot uses
+the 964 classes of its background set. It holds out every fifth drawing in each
+class, yielding 16 training and 4 held-out drawings per class, or 15,424 training
+and 3,856 held-out drawings. Class names and drawing filenames are sorted to
+keep IDs and split membership stable. This is a same-class holdout within
+the background set. Both datasets retain their native foreground/background
+polarity and repeat grayscale values across three RGB channels.
 
 All class IDs are saved alongside the dataset's class names. `CLASS_IDS` selects
 the subset shown by previews, inspection and inference. Omniglot defaults to ten
@@ -277,37 +353,41 @@ class list. Downloaded data is cached under the root `data/` folder.
 
 ## Training and checkpoints
 
-Training defaults are 28px RGB images, width 512, ten conditioning slots, six
-independent blocks, one whole-stack repetition, batch size 32 and 20 epochs.
-AdamW uses learning rate 1e-4 and gradient clipping at 1. Gradient checkpointing
-is enabled. Supported CUDA devices use BF16 automatically; FP32 remains
+Both runs default to 20 epochs. AdamW updates the model and class embeddings
+with learning rate 1e-4, zero weight decay, and gradient clipping at norm 1.
+Gradient checkpointing is enabled. Supported CUDA devices use BF16 automatically; FP32 remains
 available. Training dimensions, optimizer settings and plotting controls are
 editable in each dataset's `train.py` configuration or through its command line:
 
 ```bash
-python MNIST/train.py --width 256 --heads 4 --token-count 100
-python omniglot/train.py --epochs 30 --batch-size 16
+python MNIST/train.py --width 256 --heads 4 --token-count 100 --output MNIST/models/width256
+python omniglot/train.py --epochs 30 --batch-size 16 --output omniglot/models/run30
 python MNIST/train.py --help
 ```
 
 The model and vocabulary have frozen EMA copies, updated every optimizer step
 with decay 0.999. EMA weights are used for validation, previews and checkpoints.
+By default, epoch validation processes the first 25 held-out examples in
+one-image batches. The source-free fallback folds Y into N, so this curve
+measures the generation path. The fixed-triplet loss maps also probe edits.
+Validation and triangle maps use the requested class without conditioning dropout.
 Resizing uses antialiased bicubic interpolation. Loss windows appear every 1000
-optimizer steps, showing total and RGB-channel velocity errors; epoch sample
-grids also appear. Displays use ordinary blocking `plt.show()`—close each window
+optimizer steps, showing total velocity loss, RGB-channel MSE, and the raw
+horizontal and vertical gradient MSEs before weighting. Epoch sample grids also
+appear. Displays use ordinary blocking `plt.show()`—close each window
 to continue. `--no-show-plots` saves figures without opening windows.
 
-The checkpoint folders are always:
+The default checkpoint folders are:
 
 ```text
 MNIST/models/ripple/
 omniglot/models/ripple/
 ```
 
-Architecture metadata identifies the current independent-stage model as
-`ripple_velocity_adaln_v2`. File groups contain EMA model weights, vocabulary
-weights and configuration. The established `_rift.safetensors` filename suffix
-is retained as the current serialization convention:
+Checkpoint metadata selects the architecture: `ripple_velocity_adaln_v3` for
+the local-feature MLP head and `ripple_velocity_adaln_v2` for the RGB-input
+linear head. Each file group contains EMA model weights, EMA vocabulary weights,
+and the run configuration:
 
 ```text
 MNIST_E0001_rift.safetensors
@@ -319,9 +399,19 @@ Omniglot_E0001_conditioner.safetensors
 Omniglot_E0001_config.json
 ```
 
-Training refuses to overwrite a folder already containing matching checkpoints.
-Existing data, models and experiment outputs are preserved by repository cleanup.
-There is no old architecture, X/N/Y output-head or estimated-coefficient path.
+With `RESUME_TRAINING=True`, the trainer continues from the latest complete
+epoch in the selected output folder. The checkpoint supplies the architecture,
+image size, and class vocabulary. Epoch and step numbering continue, and
+`--epochs` is the total target epoch. For example, run
+`python MNIST/train.py --epochs 30` to continue an epoch-20 checkpoint through
+epoch 30.
+
+New checkpoints save a latest training-state file with the live model and
+vocabulary, AdamW state, RNG state, and loss history. EMA-only checkpoints also
+support resuming: training starts from the EMA weights with a fresh optimizer.
+Resume starts at an epoch boundary. Use `--no-resume-training` with a fresh
+`--output` folder to start a separate experiment. Set `MODEL_PATH` in inspection
+or inference to open a checkpoint from a custom run folder.
 
 ## Final-image inference galleries
 
@@ -370,9 +460,9 @@ progress from the remaining coefficient mass.
 - Square-resolution and rectangular/aspect-ratio generation, including odd sizes.
 - Cyclic class edits at different source/noise mixtures, with same-class controls.
 - Intermediate pixel states and conditional, null and guided velocity traces.
-- Nominal coefficient triangles and histories throughout integration.
 - Saved optimizer-step, RGB-channel and EMA validation loss curves.
-- Fixed-triplet velocity-loss triangles at training-grid and intermediate ABC values.
+- Fixed-triplet velocity-loss triangles with evenly spaced ABC probes.
+- Simulated sampling density for the current training sampler, with open-edge and corner shares.
 
 Choose sections with `RUN_*` and `SHOW_*` fields in `InspectionConfig` or the
 entry-point configuration. `SHOW_FIGURES` controls blocking plot windows;
@@ -380,22 +470,23 @@ entry-point configuration. `SHOW_FIGURES` controls blocking plot windows;
 `<dataset>/media/inspection/`. `MODEL_PATH` selects an explicit checkpoint;
 otherwise the newest matching checkpoint in `models/ripple/` is used.
 
+The density figure simulates `SAMPLING_DENSITY_SAMPLES` draws (10,000 by default)
+through the configured continuous sampler, assuming a different-class source is available. Equal-area triangles count interior
+draws. Edge and corner labels report their shares of all draws. This plot
+describes the sampling policy through simulation and requires no training log.
+
 ### Velocity-loss triangles
 
 Each diagnostic fixes held-out X/N/Y images and constructs a fresh
 `Z=aX+bN+cY` at every probe. It compares the model's conditional velocity with
-the true direct-path target, without CFG or rollouts. Paired maps show points on
-the configured training coefficient grid and unrounded intermediate points.
-Interior probes are mesh-cell centers; edge probes lie halfway between adjacent
-training-grid values. Nearby rounded counterparts provide paired error statistics.
+the true direct-path target, without CFG or rollouts. A single evenly spaced
+probe set covers the interior, open edges, and both starting corners.
 
 Maps show their X/N/Y images and use a fixed logarithmic color scale across
 training snapshots. Dots mark real evaluations; colors interpolate between them.
-Separate RGB maps are optional. Terminal X is excluded from paired statistics
-because its finite diagnostic placeholder differs from an approaching velocity.
-Absolute error near pure noise also reflects ambiguity about the exact desired
-character instance, so nearby comparisons are more informative than interpreting
-all high loss as a coefficient-generalization failure.
+Separate RGB maps are optional. The sweep omits terminal X because it has no
+unique velocity target. Absolute error near pure noise also reflects ambiguity
+about the exact desired character instance.
 
 Training evaluates the same fixed held-out cases/noise on its EMA model every
 1000 optimizer steps and at the final partial interval. PNGs and per-probe JSON
@@ -408,9 +499,8 @@ python omniglot/train.py --triangle-loss-batch-size 4
 python MNIST/train.py --triangle-loss-every 0
 ```
 
-`TRIANGLE_LOSS_DIVISIONS` must divide the checkpoint coefficient-grid resolution.
-Choosing the full grid resolution evaluates all grid points and dense intermediate
-probes; the default coarser mesh keeps routine diagnostic sweeps smaller.
+`TRIANGLE_LOSS_DIVISIONS` controls the number of subdivisions per side.
+The default of 20 gives 230 probes per triplet.
 
 ## Sampling
 
@@ -428,7 +518,7 @@ image = clamp(image + progress*velocity, 0, 1)
 Both branches receive the same ABC values. Model predictions need not exactly
 follow nominal scheduler coordinates. With exact velocities, 20 linear steps of
 0.05 traverse a full path. Inference coefficients remain continuous regardless
-of training-grid spacing. At a=1 there is no additional movement.
+of the diagnostic probe spacing. At a=1 there is no additional movement.
 
 ## Source map and automated tests
 
@@ -442,9 +532,9 @@ of training-grid spacing. At a=1 there is no additional movement.
 | `modules/profiling.py` | CPU/GPU module timing hooks and aggregation |
 | `modules/inference.py` | Current checkpoint construction and loading |
 | `modules/conditioning.py` | Shared class/PAD vocabulary and left-padding |
-| `modules/endpoint_diffusion.py` | Simplex rounding, mixtures, terminal adjustment and velocity targets |
+| `modules/endpoint_diffusion.py` | Continuous coefficient sampling, edge projection, mixtures and velocity targets |
 | `modules/triangle_sampling.py` | Guided velocity integration, progress bars and traces |
-| `modules/velocity_diagnostics.py` | On/off-grid velocity-error maps and numeric exports |
+| `modules/velocity_diagnostics.py` | Evenly spaced velocity-loss maps, probe exports and sampling density |
 | `tests/test_*.py` | Automated dataset, model, sampler, gallery, profiling and plot checks |
 
 ```bash
@@ -452,8 +542,9 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-Pytest only discovers `tests/test_*.py`; inspection scripts are not tests. Tests
-use local synthetic fixtures and small untrained models, never launching a
-training job or downloading datasets. CUDA checks run when a GPU is available.
+The suite uses local synthetic fixtures and small models. It checks the sampler's
+interior, edge, and corner frequencies, the 12 pixel features, zero-velocity
+initialization, gradient loss, checkpoint loading, and inspection exports.
+CUDA checks run when a GPU is available.
 
 RIPPLE uses the root [MIT license](LICENSE).

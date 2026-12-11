@@ -4,3 +4,4 @@ matplotlib
 safetensors
 tqdm
 numpy
+filelock

@@ -33,9 +33,10 @@ def load_checkpoint_config(model_path: str | Path, config_path: str | Path | Non
 def build_model_from_config(config: dict, device: torch.device):
     model_config = config["model"]
     architecture = model_config.get("architecture")
-    if architecture != "ripple_velocity_adaln_v2":
+    if architecture not in {"ripple_velocity_adaln_v2", "ripple_velocity_adaln_v3"}:
         raise ValueError(f"Unsupported architecture {architecture!r}; use a checkpoint produced by the current dataset training entry point.")
     model = RIPPLE(
+        local_features=architecture == "ripple_velocity_adaln_v3",
         coefficient_frequencies=model_config.get("coefficient_frequencies", 6),
         c_channels=model_config["image_channels"], d_channels=model_config["d_channels"],
         token_count=model_config["token_count"], rope_base=model_config.get("rope_base", 10000.),

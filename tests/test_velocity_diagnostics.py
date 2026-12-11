@@ -1,4 +1,4 @@
-"""Actual velocity-error probes on/off the training grid, with reproducible inputs."""
+"""Evenly spaced velocity-error probes with reproducible inputs."""
 import json
 from pathlib import Path
 import tempfile
@@ -12,7 +12,6 @@ import torch
 from modules.conditioning import ClassLabelConditioner
 from modules.velocity_diagnostics import (VelocityCase, fixed_character_cases, triangle_probes,
                                           evaluate_triangle_losses, plot_triangle_losses, save_triangle_losses)
-from modules.endpoint_diffusion import quantize_simplex
 from modules import training as train
 
 
@@ -45,18 +44,18 @@ class DiagnosticTests(unittest.TestCase):
         self.case = VelocityCase(x,n,y,5,7,1,2,22)
         self.conditioner = ClassLabelConditioner(10,5,8)
 
-    def test_probe_classes_include_true_midpoints_and_paired_grid_counterparts(self):
-        weights,on,pairs = triangle_probes(2,100)
-        torch.testing.assert_close(weights.sum(1),torch.ones(len(weights)),atol=1e-6,rtol=0)
-        torch.testing.assert_close(weights[on]*100,(weights[on]*100).round(),atol=1e-5,rtol=0)
-        self.assertTrue(bool(((weights[~on]*100-(weights[~on]*100).round()).abs().amax(1)>1e-4).all()))
-        torch.testing.assert_close(weights[pairs[:,0]],quantize_simplex(weights[pairs[:,1]]))
+    def test_probes_cover_interior_edges_and_starting_corners(self):
+        weights = triangle_probes(5)
+        torch.testing.assert_close(weights.sum(1), torch.ones(len(weights)))
+        self.assertEqual(len(weights), 20)
+        self.assertEqual(len(weights.unique(dim=0)), len(weights))
+        self.assertTrue(bool((weights > 0).all(1).any()))
+        self.assertTrue(bool((weights[:, 1] == 1).any()))
+        self.assertTrue(bool((weights[:, 2] == 1).any()))
+        self.assertFalse(bool((weights[:, 0] == 1).any()))
         for axis in range(3):
-            edge = weights[~on & (weights[:,axis]==0)]
-            self.assertEqual(len(edge),100)
-            other = (axis+1)%3
-            expected = (torch.arange(100)+.5)/100
-            torch.testing.assert_close(edge[:,other].sort().values,expected)
+            open_edge = (weights[:, axis] == 0) & ((weights > 0).sum(1) == 2)
+            self.assertEqual(int(open_edge.sum()), 4)
 
     def test_oracle_loss_is_zero_for_actual_unrounded_inputs_and_chunking_is_bounded(self):
         model = TripletOracle(self.case)
@@ -64,7 +63,7 @@ class DiagnosticTests(unittest.TestCase):
         model.dropout.eval()  # Preserve deliberately mixed submodule modes too.
         before = torch.random.get_rng_state()
         result = evaluate_triangle_losses(model,self.conditioner,[self.case],'cpu',divisions=2,
-                                           training_divisions=4,batch_size=3)[0]
+                                           batch_size=3)[0]
         torch.testing.assert_close(result['mse_rgb'],torch.zeros_like(result['mse_rgb']),atol=1e-13,rtol=0)
         self.assertTrue(all(len(weights)<=3 for weights in model.calls))
         torch.testing.assert_close(torch.cat(model.calls),result['weights'])
@@ -73,11 +72,10 @@ class DiagnosticTests(unittest.TestCase):
         self.assertTrue(self.conditioner.training)
         torch.testing.assert_close(model.parameter.grad,torch.tensor(7.))
         torch.testing.assert_close(torch.random.get_rng_state(),before,rtol=0,atol=0)
-        self.assertTrue(bool((result['weights'][result['pairs'][:,0],0]<1).all()))
 
     def test_nonzero_loss_json_and_plots_share_a_fixed_color_scale(self):
         result = evaluate_triangle_losses(TripletOracle(self.case,.1),self.conditioner,[self.case],'cpu',
-                                           divisions=2,training_divisions=4,batch_size=5)
+                                           divisions=2,batch_size=5)
         torch.testing.assert_close(result[0]['mse_rgb'],torch.full_like(result[0]['mse_rgb'],.01))
         with tempfile.TemporaryDirectory() as directory, patch.object(plt,'show') as show:
             figure = save_triangle_losses(result,directory,'loss',title='Known offset')
@@ -87,14 +85,14 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertEqual(len(payload['cases'][0]['weights']),len(result[0]['weights']))
                 self.assertEqual(payload['cases'][0]['noise_seed'],22)
                 heats = [axis.collections[0] for axis in figure.axes if axis.get_title().startswith('RGB mean:')]
-                self.assertEqual(len(heats),2)
-                self.assertEqual([(heat.norm.vmin,heat.norm.vmax) for heat in heats],[(1e-6,1.)]*2)
+                self.assertEqual(len(heats),1)
+                self.assertEqual([(heat.norm.vmin,heat.norm.vmax) for heat in heats],[(1e-6,1.)])
                 show.assert_not_called()
             finally:
                 plt.close(figure)
         figure = plot_triangle_losses(result,split_rgb=True)
         try:
-            self.assertEqual(sum(axis.get_title().startswith(('R:','G:','B:')) for axis in figure.axes),6)
+            self.assertEqual(sum(axis.get_title().startswith(('R:','G:','B:')) for axis in figure.axes),3)
         finally:
             plt.close(figure)
 
@@ -113,17 +111,25 @@ class DiagnosticTests(unittest.TestCase):
         self.assertNotEqual(first[0].seed,first[1].seed)
 
     def test_training_hook_saves_maps_and_uses_normal_blocking_show(self):
-        result = evaluate_triangle_losses(TripletOracle(self.case),self.conditioner,[self.case],'cpu',
-                                           divisions=2,training_divisions=4)
-        args = SimpleNamespace(triangle_loss_divisions=20,triangle_loss_batch_size=8,
+        from MNIST.train import CONFIG as mnist_config
+        from omniglot.train import CONFIG as omniglot_config
+
+        args = SimpleNamespace(triangle_loss_divisions=2,triangle_loss_batch_size=8,
                                triangle_loss_rgb=False,show_plots=True)
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(train,'evaluate_triangle_losses',return_value=result) as evaluate, \
-             patch.object(plt,'show') as show:
-            train.render_triangle_loss_maps(None,None,[self.case],'cpu',directory,1000,False,args)
-            show.assert_called_once()
-            self.assertEqual(evaluate.call_args.kwargs['training_divisions'],train.DEFAULT_CONFIG.COEFFICIENT_GRID_DIVISIONS)
-            self.assertTrue((Path(directory)/'triangle_losses_step_0001000.json').exists())
+        for cfg in (mnist_config, omniglot_config):
+            with self.subTest(dataset=cfg.DATASET_NAME), tempfile.TemporaryDirectory() as directory, \
+                 patch.object(plt, 'show') as show:
+                model = TripletOracle(self.case)
+                train.render_triangle_loss_maps(model, self.conditioner, [self.case], 'cpu',
+                                                directory, 1000, False, args, cfg=cfg)
+                show.assert_called_once()
+                path = Path(directory) / 'triangle_losses_step_0001000.json'
+                case, = json.loads(path.read_text())['cases']
+                expected = triangle_probes(2)
+                torch.testing.assert_close(torch.cat(model.calls), expected)
+                torch.testing.assert_close(torch.tensor(case['weights']), expected)
+                self.assertNotIn('on_training_grid', case)
+                self.assertNotIn('paired_indices', case)
 
 
 if __name__ == '__main__':

@@ -9,14 +9,16 @@ from modules.training import TrainingConfig, main as run_training
 
 CONFIG = TrainingConfig(
     DATASET_NAME='MNIST',
+    RESUME_TRAINING=True,  # Continue from the latest checkpoint in this run folder.
     IMAGE_SIZE=28,  # Spatial training resolution in pixels.
     D_CHANNELS=512,  # Feature-vector width used throughout the model.
     TOKEN_COUNT=10,  # Active conditioning workspace size, including padding.
-    BLOCK_COUNT=6,  # Independently learned four-stage blocks.
-    PROCESSOR_REPEATS=1,  # Whole-stack executions per model call.
+    BLOCK_COUNT=2,  # Independently learned four-stage blocks.
+    PROCESSOR_REPEATS=3,  # Whole-stack executions per model call.
     BATCH_SIZE=32,  # Images per optimizer update.
     LR=1e-4,  # AdamW learning rate.
-    COEFFICIENT_GRID_DIVISIONS=1000,  # Reciprocal training coefficient-grid spacing.
+    LOCAL_FEATURES=True,  # Feed 12 RGB and neighborhood features to the encoder and velocity MLP.
+    GRADIENT_LOSS_WEIGHT=1.0,  # Match horizontal and vertical velocity differences.
     SAMPLE_SCHEDULE='linear',  # linear: fixed progress; phi: geometric reduction of remaining mass.
     SAMPLE_STEPS=20,  # Integration iterations in epoch previews.
     SAMPLE_STEP_SIZE=.05,  # Coefficient progress per linear integration step.
